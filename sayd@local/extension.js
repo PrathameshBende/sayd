@@ -459,6 +459,7 @@ export default class saydExtension extends Extension {
             : settings.get_int('idle-timeout-minutes') * 60;
 
         const config = {
+            engine: settings.get_string('engine'),
             model: settings.get_string('model'),
             input_device: settings.get_string('input-device'),
             chunk_seconds: settings.get_double('chunk-seconds'),

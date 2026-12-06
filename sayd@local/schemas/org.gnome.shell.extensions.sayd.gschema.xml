@@ -9,6 +9,16 @@
       <description>Keybinding to start/stop recording.</description>
     </key>
 
+    <key name="engine" type="s">
+      <choices>
+        <choice value="parakeet"/>
+        <choice value="whisper"/>
+      </choices>
+      <default>"parakeet"</default>
+      <summary>Speech-to-text engine</summary>
+      <description>parakeet: NVIDIA Parakeet TDT 0.6B v2 on CPU (sherpa-onnx). whisper: faster-whisper (GPU recommended).</description>
+    </key>
+
     <key name="vocabulary" type="s">
       <default>""</default>
       <summary>Custom words</summary>

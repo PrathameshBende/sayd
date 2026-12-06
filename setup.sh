@@ -50,9 +50,26 @@ else
     python3 -m venv "$DAEMON_DIR/venv"
     "$DAEMON_DIR/venv/bin/pip" install --upgrade pip -q
 fi
-"$DAEMON_DIR/venv/bin/pip" install faster-whisper sounddevice numpy -q
+"$DAEMON_DIR/venv/bin/pip" install sherpa-onnx faster-whisper sounddevice numpy -q
 
-# The CUDA libraries are ~2-3 GB: only fetch them when there is an NVIDIA GPU.
+# Parakeet model for the default engine (~640 MB). The daemon would also fetch
+# it on first use, but doing it here avoids a long first "loading" state.
+PARAKEET=sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8
+if [ -f "$DAEMON_DIR/models/$PARAKEET/encoder.int8.onnx" ]; then
+    echo "==> Parakeet model already downloaded"
+else
+    echo "==> Downloading Parakeet speech model (~640 MB)"
+    mkdir -p "$DAEMON_DIR/models"
+    TMP=$(mktemp -d "$DAEMON_DIR/models/.dl.XXXXXX")
+    curl -fL --progress-bar -o "$TMP/model.tar.bz2" \
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$PARAKEET.tar.bz2"
+    tar xjf "$TMP/model.tar.bz2" -C "$TMP" --no-same-owner
+    mv "$TMP/$PARAKEET" "$DAEMON_DIR/models/"
+    rm -rf "${TMP:?}"
+fi
+
+# The CUDA libraries are ~2-3 GB and only used by the Whisper engine: only
+# fetch them when there is an NVIDIA GPU.
 if [ -e /proc/driver/nvidia/version ] || lspci 2>/dev/null | grep -qi 'nvidia'; then
     echo "==> NVIDIA GPU found: installing CUDA pip packages for GPU transcription"
     "$DAEMON_DIR/venv/bin/pip" install nvidia-cublas-cu12 nvidia-cudnn-cu12 -q
