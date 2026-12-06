@@ -29,6 +29,27 @@ a post-correction step.
 `vad_filter`. sayd already does its own speech detection, and the extra filter clips word edges.
 Turning it off took clean errors from 5.6 % to 4.9 % at the same speed.
 
+## Parakeet on the GPU (follow-up)
+
+The int8 and fp16 results above were the wrong way to put Parakeet on a GTX 1650. What works is
+**8-bit weight-only quantization** (onnxruntime `MatMulNBits`, block size 32, symmetric): the
+weights are stored in 8 bits but all maths runs in float32 on the GPU, so nothing falls back to the
+CPU. Also required: cuDNN `HEURISTIC` algorithm search (the default `EXHAUSTIVE` re-benchmarks
+every new clip length, which made earlier GPU runs look slow) and `kSameAsRequested` memory growth.
+"CPU s" is CPU time used per 3–10 s segment, across all cores: how much it slows Firefox down.
+
+| Config | Clean | Noisy | Dictation | Latency median | CPU s / segment | VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| **Parakeet 8-bit weights, GPU** | 2.87 | 3.39 | 2.14 | **0.13 s** | **0.17** | 1.9 GB |
+| Parakeet fp32, GPU | 2.87 | 3.13 | 2.14 | 0.12 s | 0.15 | 3.4 GB |
+| Parakeet 4-bit weights, GPU | 2.96 | 3.39 | 1.43 | 0.14 s | 0.18 | 1.6 GB |
+| Parakeet int8, sherpa-onnx CPU t6 (current) | 2.87 | 3.57 | 2.14 | 0.37 s | 2.63 | – |
+| Parakeet 8-bit weights, CPU t6 | 2.87 | 3.39 | 2.14 | 0.80 s | 5.53 | – |
+
+8-bit on the GPU is 3× faster than the CPU engine and uses **15× less CPU**, with the same
+accuracy. fp32 is marginally faster but takes 3.4 of the 4 GB VRAM; 4-bit saves little more memory.
+Word timestamps (needed for sayd's hold-back) come from `onnx-asr`'s `with_timestamps()`.
+
 ## Method
 
 * **Test set** (`make_dataset.py`), 17.6 minutes in total:

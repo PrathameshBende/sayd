@@ -5,8 +5,9 @@ sayd-daemon.py - Speech-to-text background daemon for GNOME/Wayland.
 Reads config from ~/.config/sayd/config.json (written by the GNOME
 extension's preferences page).
 
-Speech-to-text engine: NVIDIA Parakeet TDT 0.6B v2 on CPU via sherpa-onnx
-(default), or faster-whisper. See bench/RESULTS.md for the comparison.
+Speech-to-text engine: NVIDIA Parakeet TDT 0.6B v2 on the GPU via
+onnxruntime-gpu, falling back to the same model on the CPU via sherpa-onnx
+(default); Parakeet on CPU only; or faster-whisper. See bench/RESULTS.md for the comparison.
 
 Audio is split into segments at natural pauses (not at fixed intervals). With
 Whisper, the tail of the text already typed is passed as a prompt so context
@@ -66,11 +67,11 @@ DEFAULTS = {
     "model":           "small.en",  # Whisper model (engine = whisper)
     "input_device":    "",          # "" = system default
     "chunk_seconds":   12,          # max segment length; segments normally end at pauses
-    "engine":          "parakeet",  # "parakeet" (CPU, recommended) or "whisper"
+    "engine":          "parakeet",  # "parakeet" (GPU, CPU fallback), "parakeet-cpu" or "whisper"
     "cpu_threads":     0,           # 0 = auto (physical cores, max 6)
     "vocabulary":      "",          # names/terms to bias recognition, e.g. "Prathamesh, The Mentalist"
     "idle_timeout":    900,         # seconds; 0 = never
-    "cpu_fallback":    True,        # fall back to CPU if CUDA unavailable
+    "cpu_fallback":    True,        # fall back to CPU if the GPU is unavailable
     "color_idle":      "#ffffff",
     "color_recording": "#ff5050",
     "color_loading":   "#d0a000",
@@ -258,10 +259,117 @@ class WhisperEngine:
         return "".join(seg.text for seg in kept).strip(), words
 
 
+# The same Parakeet model with 8-bit weights for the GPU, built by setup.sh
+# from istupakov/parakeet-tdt-0.6b-v2-onnx. Weights are 8-bit, maths is fp32,
+# so every op runs on the GPU (int8/fp16 variants fall back to CPU or break on
+# a GTX 16xx). ~1.9 GB VRAM, ~0.12 s per segment, ~0.15 s of CPU time.
+PARAKEET_GPU_DIR = MODELS_DIR / "parakeet-tdt-0.6b-v2-w8"
+
+
+class ParakeetGpuEngine:
+    """Parakeet TDT 0.6B v2 on an NVIDIA GPU via onnxruntime-gpu + onnx-asr.
+    CUDA comes from pip packages in sayd's venv; only the driver is external."""
+    device = "cuda"
+
+    def __init__(self):
+        if not (PARAKEET_GPU_DIR / "encoder-model.onnx").exists():
+            raise RuntimeError(f"GPU model not found in {PARAKEET_GPU_DIR} (run setup.sh)")
+        import onnxruntime as ort
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            raise RuntimeError("onnxruntime-gpu is not installed (run setup.sh)")
+        if hasattr(ort, "preload_dlls"):
+            ort.preload_dlls()          # load CUDA/cuDNN from the venv's nvidia packages
+        # Ask the CUDA runtime first: cheap, and onnxruntime would otherwise
+        # quietly load the whole model on the CPU before we could tell.
+        import ctypes
+        n = ctypes.c_int(0)
+        try:
+            rc = ctypes.CDLL("libcudart.so.12").cudaGetDeviceCount(ctypes.byref(n))
+        except OSError as exc:
+            raise RuntimeError(f"CUDA runtime not found ({exc}); run setup.sh")
+        if rc != 0 or n.value < 1:
+            raise RuntimeError(f"no usable NVIDIA GPU (CUDA error {rc}; "
+                               "after a driver update, reboot)")
+        import onnx_asr
+        so = ort.SessionOptions()
+        so.log_severity_level = 3       # hide the harmless "Memcpy nodes added" warning
+        cuda = {
+            "cudnn_conv_algo_search": "HEURISTIC",       # EXHAUSTIVE re-tunes per clip length
+            "arena_extend_strategy": "kSameAsRequested",  # don't over-reserve VRAM
+        }
+        log.info("Loading Parakeet TDT 0.6B v2 (8-bit weights, GPU)...")
+        model = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v2", str(PARAKEET_GPU_DIR),
+                                    sess_options=so,
+                                    providers=[("CUDAExecutionProvider", cuda)])
+        # onnxruntime silently drops to CPU if CUDA can't start (e.g. driver
+        # updated without a reboot). That would be slow, so treat it as failure.
+        sessions = [v for v in vars(model.asr).values() if isinstance(v, ort.InferenceSession)]
+        if not sessions or any("CUDAExecutionProvider" not in x.get_providers() for x in sessions):
+            raise RuntimeError("CUDA could not be initialised (driver problem? try rebooting)")
+        self.model = model.with_timestamps()
+        log.info("Parakeet loaded on GPU.")
+
+    def transcribe(self, audio, context, hotwords, want_words):
+        r = self.model.recognize(audio, sample_rate=SAMPLE_RATE)
+        words = None
+        if want_words:
+            # A token starting with a space begins a new word; a bare " "
+            # token can come before the word's first letters.
+            words, new = [], True
+            for tok, ts in zip(r.tokens or [], r.timestamps or []):
+                new = new or tok.startswith(" ")
+                t = tok.strip()
+                if not t:
+                    continue
+                if new or not words:
+                    words.append([ts, t])
+                    new = False
+                else:
+                    words[-1][1] += t
+            words = [(t, w) for t, w in words]
+        return (r.text or "").strip(), words
+
+
+class ParakeetAutoEngine:
+    """Parakeet on the GPU, falling back to the CPU build of the same model
+    (identical text) if the GPU can't be used or fails mid-session. The GPU is
+    tried again the next time the model loads (e.g. after the idle timeout)."""
+
+    def __init__(self):
+        self.impl = None
+        try:
+            self.impl = ParakeetGpuEngine()
+            self.impl.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), "", None, True)
+        except Exception as exc:
+            self.impl = None
+            if not cfg("cpu_fallback"):
+                log.error("GPU unavailable and cpu_fallback=false: %s", exc)
+                raise
+            log.warning("GPU unavailable (%s). Using Parakeet on the CPU instead; "
+                        "the GPU will be tried again next time the model loads.", exc)
+            self.impl = ParakeetEngine()
+        self.device = self.impl.device
+
+    def transcribe(self, audio, context, hotwords, want_words):
+        try:
+            return self.impl.transcribe(audio, context, hotwords, want_words)
+        except Exception:
+            if self.device != "cuda" or not cfg("cpu_fallback"):
+                raise
+            log.exception("GPU transcription failed. Switching to Parakeet on the CPU.")
+            self.impl = None
+            self.impl = ParakeetEngine()
+            self.device = "cpu"
+            return self.impl.transcribe(audio, context, hotwords, want_words)
+
+
 def load_engine():
-    if (cfg("engine") or "parakeet") == "whisper":
+    engine = cfg("engine") or "parakeet"
+    if engine == "whisper":
         return WhisperEngine()
-    return ParakeetEngine()
+    if engine == "parakeet-cpu":
+        return ParakeetEngine()
+    return ParakeetAutoEngine()
 
 
 # ---------------------------------------------------------------------------

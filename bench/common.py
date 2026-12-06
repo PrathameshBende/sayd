@@ -80,19 +80,20 @@ def run(name, transcribe, data, meta, warmup=2, dump_errors=0):
         transcribe(x["audio"])
     per = {}
     lat_typ = []   # latency on 3-10 s clips = typical dictation segment
+    cpu_typ = []   # CPU-seconds burned (all threads) on those clips
     all_lat, all_audio = 0.0, 0.0
     errs = []
     for x in data:
-        t0 = time.perf_counter()
+        t0 = time.perf_counter(); c0 = time.process_time()
         hyp = transcribe(x["audio"])
-        dt = time.perf_counter() - t0
+        dt = time.perf_counter() - t0; dc = time.process_time() - c0
         dur = len(x["audio"]) / SR
         e, n = edits(x["ref"], hyp)
         p = per.setdefault(x["set"], [0, 0])
         p[0] += e; p[1] += n
         all_lat += dt; all_audio += dur
         if 3 <= dur <= 10:
-            lat_typ.append(dt)
+            lat_typ.append(dt); cpu_typ.append(dc)
         if e and len(errs) < dump_errors:
             errs.append((x["ref"], hyp))
     res = dict(name=name, **meta,
@@ -100,12 +101,13 @@ def run(name, transcribe, data, meta, warmup=2, dump_errors=0):
                lat_typ_median=round(float(np.median(lat_typ)), 3) if lat_typ else None,
                lat_typ_p90=round(float(np.percentile(lat_typ, 90)), 3) if lat_typ else None,
                rtf=round(all_lat / all_audio, 4),
+               cpu_typ_median=round(float(np.median(cpu_typ)), 3) if cpu_typ else None,
                rss_mb=rss_mb(), gpu_mb=gpu_mem_mb(), t=time.strftime("%F %T"))
     with open(RESULTS, "a") as f:
         f.write(json.dumps(res) + "\n")
     w = res["wer"]
     print(f"{name:42s} WER clean {w.get('clean', '-'):>5} noisy {w.get('noisy', '-'):>5} dict {w.get('dictation', '-'):>5} | "
-          f"5s-seg median {res['lat_typ_median']}s p90 {res['lat_typ_p90']}s | RTF {res['rtf']} | "
+          f"5s-seg median {res['lat_typ_median']}s p90 {res['lat_typ_p90']}s CPU {res['cpu_typ_median']}s | RTF {res['rtf']} | "
           f"RAM {res['rss_mb']}MB GPU {res['gpu_mb']}MB", flush=True)
     for r, h in errs:
         print("    REF:", r, "\n    GOT:", h)

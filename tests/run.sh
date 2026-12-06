@@ -3,7 +3,7 @@
 set -euo pipefail
 VENV="$HOME/.local/share/sayd/venv"
 PYLIB=$("$VENV/bin/python3" -c 'import site; print(site.getsitepackages()[0])')
-for pkg in cublas cudnn cuda_nvrtc cuda_runtime; do
+for pkg in cuda_runtime cublas cudnn cufft curand cuda_nvrtc nvjitlink; do
     [ -d "$PYLIB/nvidia/$pkg/lib" ] && LD_LIBRARY_PATH="$PYLIB/nvidia/$pkg/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 done
 export LD_LIBRARY_PATH

@@ -12,11 +12,12 @@
     <key name="engine" type="s">
       <choices>
         <choice value="parakeet"/>
+        <choice value="parakeet-cpu"/>
         <choice value="whisper"/>
       </choices>
       <default>"parakeet"</default>
       <summary>Speech-to-text engine</summary>
-      <description>parakeet: NVIDIA Parakeet TDT 0.6B v2 on CPU (sherpa-onnx). whisper: faster-whisper (GPU recommended).</description>
+      <description>parakeet: NVIDIA Parakeet TDT 0.6B v2 on the GPU, falling back to the CPU. parakeet-cpu: the same model on the CPU only. whisper: faster-whisper.</description>
     </key>
 
     <key name="vocabulary" type="s">
@@ -58,7 +59,7 @@
     <key name="cpu-fallback" type="b">
       <default>true</default>
       <summary>CPU fallback</summary>
-      <description>Fall back to CPU if GPU/CUDA is unavailable. If false and CUDA fails, the daemon exits.</description>
+      <description>Fall back to CPU if the GPU is unavailable. If false and the GPU fails, the daemon exits.</description>
     </key>
 
     <key name="color-idle" type="s">

@@ -1,0 +1,42 @@
+# Exact versions sayd is tested with. setup.sh installs these; re-running it
+# always gives the same environment, so package updates can't break sayd.
+# To upgrade deliberately: change a version here, re-run setup.sh and tests/run.sh.
+numpy==2.4.6
+sounddevice==0.5.5
+cffi==2.0.0
+pycparser==3.0
+# Parakeet on CPU (also the GPU engine's fallback)
+sherpa-onnx==2.0.3
+sherpa-onnx-core==2.0.3
+# Parakeet on GPU (onnxruntime / onnxruntime-gpu is chosen by setup.sh)
+onnx-asr==0.12.0
+onnxruntime==1.26.0
+flatbuffers==25.12.19
+packaging==26.2
+protobuf==7.35.1
+# Whisper engine
+faster-whisper==1.2.1
+ctranslate2==4.8.0
+tokenizers==0.23.1
+huggingface_hub==1.19.0
+hf-xet==1.5.1
+av==17.1.0
+tqdm==4.68.2
+PyYAML==6.0.3
+filelock==3.29.4
+fsspec==2026.4.0
+httpx==0.28.1
+httpcore==1.0.9
+h11==0.16.0
+anyio==4.13.0
+idna==3.18
+certifi==2026.5.20
+typer==0.25.1
+click==8.4.1
+rich==15.0.0
+markdown-it-py==4.2.0
+mdurl==0.1.2
+Pygments==2.20.0
+shellingham==1.5.4
+annotated-doc==0.0.4
+typing_extensions==4.15.0
