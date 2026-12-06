@@ -9,6 +9,12 @@
       <description>Keybinding to start/stop recording.</description>
     </key>
 
+    <key name="vocabulary" type="s">
+      <default>""</default>
+      <summary>Custom words</summary>
+      <description>Comma-separated names and terms passed to Whisper as hotwords to improve recognition.</description>
+    </key>
+
     <key name="model" type="s">
       <default>"small.en"</default>
       <summary>Whisper model name</summary>
@@ -22,9 +28,9 @@
     </key>
 
     <key name="chunk-seconds" type="d">
-      <default>3.5</default>
-      <summary>Audio chunk duration (seconds)</summary>
-      <description>How many seconds of audio to accumulate before transcribing.</description>
+      <default>12.0</default>
+      <summary>Maximum segment length (seconds)</summary>
+      <description>Speech is transcribed at natural pauses; this caps segment length when there is no pause.</description>
     </key>
 
     <key name="idle-timeout-never" type="b">

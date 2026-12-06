@@ -2,7 +2,8 @@
  *
  * Topbar mic indicator + Super+H hotkey for the local speech-to-text daemon.
  *
- * - Polls ~/.local/share/sayd/control.sock every second for status.
+ * - Polls ~/.local/share/sayd/control.sock every second for status, using
+ *   async I/O with a timeout so a stuck daemon cannot freeze the Shell.
  * - Left-click or Super+H sends "toggle". If the daemon isn't running yet,
  *   launches it first (cold start), shows "loading..." until ready, then
  *   sends "toggle" once it reports idle.
@@ -40,7 +41,9 @@ const DAEMON_LAUNCHER = GLib.build_filenamev([
 ]);
 
 const POLL_INTERVAL_MS = 1000;
-const SOCKET_TIMEOUT_MICROSECONDS = 1500000; // 1.5s
+// Hard cap on any single daemon request. Everything is async, so even a hung
+// daemon can never block GNOME Shell (which on Wayland is the whole desktop).
+const REQUEST_TIMEOUT_MS = 1500;
 
 // States as reported by the daemon over the socket, plus local extension states.
 const State = {
@@ -218,6 +221,9 @@ export default class saydExtension extends Extension {
         this._currentState = State.NOT_RUNNING;
         this._daemonLaunching = false;
         this._pendingToggleAfterLoad = false;
+        this._pollInFlight = false;
+        this._toggleInFlight = false;
+        this._cancellable = new Gio.Cancellable();
 
         // Poll the socket every second.
         this._pollSourceId = GLib.timeout_add(
@@ -240,6 +246,10 @@ export default class saydExtension extends Extension {
     }
 
     disable() {
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
         if (this._pollSourceId) {
             GLib.source_remove(this._pollSourceId);
             this._pollSourceId = null;
@@ -261,54 +271,103 @@ export default class saydExtension extends Extension {
     // -----------------------------------------------------------------
 
     /**
-     * Send a single-line command to the daemon socket and return the
-     * trimmed response string, or null on failure (daemon not running).
-     * This is a blocking call with a short timeout; the socket protocol
-     * is tiny so this stays fast.
+     * Send a single-line command to the daemon socket without blocking the
+     * Shell. Calls callback(response) with the trimmed response string, or
+     * null on failure / timeout (daemon not running or stuck).
      */
-    _sendCommandSync(command) {
+    _sendCommand(command, callback = () => {}) {
+        if (!GLib.file_test(SOCKET_PATH, GLib.FileTest.EXISTS)) {
+            callback(null);
+            return;
+        }
+
+        const parent = this._cancellable;
+        if (!parent) {
+            callback(null);
+            return;
+        }
+        const cancellable = new Gio.Cancellable();
+        const parentId = parent.connect(() => cancellable.cancel());
         let connection = null;
-        try {
-            const socketClient = new Gio.SocketClient();
-            const address = new Gio.UnixSocketAddress({path: SOCKET_PATH});
-            connection = socketClient.connect(address, null);
+        let finished = false;
 
-            const outStream = connection.get_output_stream();
-            const inStream = connection.get_input_stream();
+        const timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, REQUEST_TIMEOUT_MS, () => {
+            cancellable.cancel();
+            return GLib.SOURCE_REMOVE;
+        });
 
-            const data = command + '\n';
-            outStream.write_all(data, null);
-
-            // Read response (small, single line).
-            const dataInStream = new Gio.DataInputStream({
-                base_stream: inStream,
-            });
-            const [line] = dataInStream.read_line_utf8(null);
-
-            connection.close(null);
-            return line ? line.trim() : null;
-        } catch (e) {
+        const finish = response => {
+            if (finished)
+                return;
+            finished = true;
+            GLib.source_remove(timeoutId);
+            parent.disconnect(parentId);
             if (connection) {
-                try {
-                    connection.close(null);
-                } catch (_e) { /* ignore */ }
+                connection.close_async(GLib.PRIORITY_DEFAULT, null, (c, r) => {
+                    try {
+                        c.close_finish(r);
+                    } catch (_e) { /* ignore */ }
+                });
             }
-            return null;
+            // Don't call back into a disabled extension.
+            if (this._cancellable)
+                callback(response);
+        };
+
+        try {
+            const client = new Gio.SocketClient();
+            const address = new Gio.UnixSocketAddress({path: SOCKET_PATH});
+            client.connect_async(address, cancellable, (c, res) => {
+                try {
+                    connection = c.connect_finish(res);
+                    const bytes = new GLib.Bytes(new TextEncoder().encode(`${command}\n`));
+                    connection.get_output_stream().write_bytes_async(
+                        bytes, GLib.PRIORITY_DEFAULT, cancellable, (o, wres) => {
+                            try {
+                                o.write_bytes_finish(wres);
+                                const din = new Gio.DataInputStream({
+                                    base_stream: connection.get_input_stream(),
+                                });
+                                din.read_line_async(GLib.PRIORITY_DEFAULT, cancellable, (d, rres) => {
+                                    try {
+                                        const [line] = d.read_line_finish_utf8(rres);
+                                        finish(line ? line.trim() : null);
+                                    } catch (_e) {
+                                        finish(null);
+                                    }
+                                });
+                            } catch (_e) {
+                                finish(null);
+                            }
+                        });
+                } catch (_e) {
+                    finish(null);
+                }
+            });
+        } catch (_e) {
+            finish(null);
         }
     }
 
     _poll() {
-        const response = this._sendCommandSync('status');
+        if (this._pollInFlight)
+            return;
+        this._pollInFlight = true;
+        this._sendCommand('status', response => {
+            this._pollInFlight = false;
+            this._onStatus(response);
+        });
+    }
 
+    _onStatus(response) {
         if (response === null) {
-            // Socket not present / connection refused -> daemon not running,
+            // Socket not present / refused / timed out -> daemon not running,
             // unless we're in the middle of launching it.
             this._currentState = this._daemonLaunching ? State.LOADING : State.NOT_RUNNING;
         } else if (Object.values(State).includes(response)) {
             this._currentState = response;
-            if (response !== State.NOT_RUNNING) {
+            if (response !== State.NOT_RUNNING)
                 this._daemonLaunching = false;
-            }
         } else {
             this._currentState = State.NOT_RUNNING;
         }
@@ -318,10 +377,14 @@ export default class saydExtension extends Extension {
         // If we were waiting to send a toggle once the daemon became ready.
         if (this._pendingToggleAfterLoad && this._currentState === State.IDLE) {
             this._pendingToggleAfterLoad = false;
-            this._sendCommandSync('toggle');
-            // Reflect immediately for snappier UI; next poll will confirm.
             this._currentState = State.RECORDING;
             this._indicator.setState(this._currentState);
+            this._sendCommand('toggle', r => {
+                if (r !== null && Object.values(State).includes(r)) {
+                    this._currentState = r;
+                    this._indicator.setState(r);
+                }
+            });
         }
     }
 
@@ -331,18 +394,19 @@ export default class saydExtension extends Extension {
 
     /** Send an arbitrary command to the daemon (used by the menu items). */
     sendCommand(command) {
-        const response = this._sendCommandSync(command);
-        if (response !== null) {
-            if (Object.values(State).includes(response))
-                this._currentState = response;
-            this._indicator.setState(this._currentState);
-        }
         if (command === 'quit') {
             this._currentState = State.NOT_RUNNING;
             this._daemonLaunching = false;
             this._pendingToggleAfterLoad = false;
             this._indicator.setState(this._currentState);
         }
+        this._sendCommand(command, response => {
+            if (command !== 'quit' && response !== null &&
+                Object.values(State).includes(response)) {
+                this._currentState = response;
+                this._indicator.setState(this._currentState);
+            }
+        });
     }
 
     /**
@@ -350,28 +414,36 @@ export default class saydExtension extends Extension {
      * show a loading state, and toggle once it becomes ready.
      */
     requestToggle() {
-        const response = this._sendCommandSync('toggle');
-
-        if (response !== null) {
-            // Daemon responded directly.
-            if (response === State.LOADING) {
-                // Daemon is up but model still loading; queue the toggle.
-                this._pendingToggleAfterLoad = true;
-                this._currentState = State.LOADING;
-            } else if (Object.values(State).includes(response)) {
-                this._currentState = response;
-            }
-            this._indicator.setState(this._currentState);
+        if (this._toggleInFlight)
             return;
-        }
+        this._toggleInFlight = true;
 
-        // No daemon running at all -> launch it.
-        if (!this._daemonLaunching) {
-            this._launchDaemon();
-        }
-        this._pendingToggleAfterLoad = true;
-        this._currentState = State.LOADING;
-        this._indicator.setState(this._currentState);
+        this._sendCommand('toggle', response => {
+            this._toggleInFlight = false;
+
+            if (response !== null) {
+                if (response === State.LOADING) {
+                    // Daemon is up but model still loading; queue the toggle.
+                    this._pendingToggleAfterLoad = true;
+                    this._currentState = State.LOADING;
+                } else if (Object.values(State).includes(response)) {
+                    this._currentState = response;
+                }
+                this._indicator.setState(this._currentState);
+                return;
+            }
+
+            // Daemon reachable but stuck: don't spawn a second one.
+            if (GLib.file_test(SOCKET_PATH, GLib.FileTest.EXISTS) && this._currentState !== State.NOT_RUNNING)
+                return;
+
+            // No daemon running at all -> launch it.
+            if (!this._daemonLaunching)
+                this._launchDaemon();
+            this._pendingToggleAfterLoad = true;
+            this._currentState = State.LOADING;
+            this._indicator.setState(this._currentState);
+        });
     }
 
     /**
@@ -390,6 +462,7 @@ export default class saydExtension extends Extension {
             model: settings.get_string('model'),
             input_device: settings.get_string('input-device'),
             chunk_seconds: settings.get_double('chunk-seconds'),
+            vocabulary: settings.get_string('vocabulary'),
             idle_timeout: idleTimeoutSeconds,
             cpu_fallback: settings.get_boolean('cpu-fallback'),
             color_idle: settings.get_string('color-idle'),
