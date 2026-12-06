@@ -140,6 +140,21 @@ export default class saydPreferences extends ExtensionPreferences {
         modelGroup.add(cpuFallbackRow);
         settings.bind('cpu-fallback', cpuFallbackRow, 'active', Gio.SettingsBindFlags.DEFAULT);
 
+        // --- Vocabulary group ---
+        const vocabGroup = new Adw.PreferencesGroup({
+            title: _('Custom Words'),
+            description: _('Names and terms the model should prefer, separated by commas (e.g. your name, show titles, project names)'),
+        });
+        generalPage.add(vocabGroup);
+
+        const vocabRow = new Adw.EntryRow({
+            title: _('Words and names'),
+            show_apply_button: true,
+            text: settings.get_string('vocabulary'),
+        });
+        vocabRow.connect('apply', () => settings.set_string('vocabulary', vocabRow.text));
+        vocabGroup.add(vocabRow);
+
         // -----------------------------------------------------------
         // Page: Audio
         // -----------------------------------------------------------
@@ -230,17 +245,17 @@ export default class saydPreferences extends ExtensionPreferences {
 
         // --- Chunking group ---
         const chunkGroup = new Adw.PreferencesGroup({
-            title: _('Transcription Chunking'),
-            description: _('How much audio to accumulate before transcribing'),
+            title: _('Segmenting'),
+            description: _('Speech is transcribed whenever you pause. This caps how long a segment can get if you talk without pausing.'),
         });
         audioPage.add(chunkGroup);
 
         const chunkRow = new Adw.SpinRow({
-            title: _('Chunk length (seconds)'),
-            subtitle: _('Shorter feels more responsive; longer is more accurate'),
+            title: _('Maximum segment length (seconds)'),
+            subtitle: _('Longer keeps more context; shorter shows text sooner during long run-on speech'),
             adjustment: new Gtk.Adjustment({
-                lower: 1.0,
-                upper: 10.0,
+                lower: 4.0,
+                upper: 28.0,
                 step_increment: 0.5,
                 page_increment: 1.0,
                 value: settings.get_double('chunk-seconds'),
@@ -445,7 +460,7 @@ export default class saydPreferences extends ExtensionPreferences {
 
             _logCancellable = new Gio.Cancellable();
             try {
-                const socketClient = new Gio.SocketClient();
+                const socketClient = new Gio.SocketClient({timeout: 2});
                 const address = new Gio.UnixSocketAddress({path: SOCKET_PATH});
                 _logConnection = socketClient.connect(address, _logCancellable);
 
@@ -463,6 +478,10 @@ export default class saydPreferences extends ExtensionPreferences {
                     stopLogStream();
                     return;
                 }
+
+                // The 2s timeout was only for the handshake; log lines can be
+                // minutes apart.
+                _logConnection.get_socket().set_timeout(0);
 
                 _logStreaming = true;
                 startLogButton.sensitive = false;
@@ -517,7 +536,7 @@ export default class saydPreferences extends ExtensionPreferences {
         // setting changes.
         // -----------------------------------------------------------
         const keysToWatch = [
-            'model', 'input-device', 'chunk-seconds',
+            'model', 'input-device', 'chunk-seconds', 'vocabulary',
             'idle-timeout-never', 'idle-timeout-minutes', 'cpu-fallback',
             'color-idle', 'color-recording', 'color-loading',
         ];
@@ -531,6 +550,7 @@ export default class saydPreferences extends ExtensionPreferences {
                 model: settings.get_string('model'),
                 input_device: settings.get_string('input-device'),
                 chunk_seconds: settings.get_double('chunk-seconds'),
+                vocabulary: settings.get_string('vocabulary'),
                 idle_timeout: idleTimeoutSeconds,
                 cpu_fallback: settings.get_boolean('cpu-fallback'),
                 color_idle: settings.get_string('color-idle'),
@@ -611,7 +631,7 @@ function addColorRow(group, settings, key, title) {
 function sendCommandSync(command) {
     let connection = null;
     try {
-        const socketClient = new Gio.SocketClient();
+        const socketClient = new Gio.SocketClient({timeout: 2});
         const address = new Gio.UnixSocketAddress({path: SOCKET_PATH});
         connection = socketClient.connect(address, null);
 

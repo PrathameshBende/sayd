@@ -43,13 +43,22 @@ echo "==> Copying sayd-daemon.py"
 cp "$SCRIPT_DIR/sayd-daemon.py" "$DAEMON_DIR/sayd-daemon.py"
 chmod +x "$DAEMON_DIR/sayd-daemon.py"
 
-echo "==> Setting up Python virtual environment"
-python3 -m venv "$DAEMON_DIR/venv"
-"$DAEMON_DIR/venv/bin/pip" install --upgrade pip -q
+if [ -x "$DAEMON_DIR/venv/bin/python3" ]; then
+    echo "==> Reusing existing Python virtual environment"
+else
+    echo "==> Creating Python virtual environment"
+    python3 -m venv "$DAEMON_DIR/venv"
+    "$DAEMON_DIR/venv/bin/pip" install --upgrade pip -q
+fi
 "$DAEMON_DIR/venv/bin/pip" install faster-whisper sounddevice numpy -q
 
-echo "==> Installing CUDA pip packages (required for GPU transcription)"
-"$DAEMON_DIR/venv/bin/pip" install nvidia-cublas-cu12 nvidia-cudnn-cu12 -q
+# The CUDA libraries are ~2-3 GB: only fetch them when there is an NVIDIA GPU.
+if [ -e /proc/driver/nvidia/version ] || lspci 2>/dev/null | grep -qi 'nvidia'; then
+    echo "==> NVIDIA GPU found: installing CUDA pip packages for GPU transcription"
+    "$DAEMON_DIR/venv/bin/pip" install nvidia-cublas-cu12 nvidia-cudnn-cu12 -q
+else
+    echo "==> No NVIDIA GPU found: skipping CUDA packages (CPU transcription)"
+fi
 
 # ---------------------------------------------------------------------------
 # launch-daemon.sh  (written here so the python version is always correct)
@@ -95,19 +104,26 @@ chmod +x "$DAEMON_DIR/launch-daemon.sh"
 # /dev/uinput permissions (udev rule)
 # ---------------------------------------------------------------------------
 
-echo "==> Installing udev rule for /dev/uinput"
-sudo tee /etc/udev/rules.d/99-uinput.rules > /dev/null << 'UDEV'
-KERNEL=="uinput", GROUP="input", MODE="0660"
-UDEV
-sudo udevadm control --reload-rules
-sudo udevadm trigger
+UDEV_RULE='KERNEL=="uinput", GROUP="input", MODE="0660"'
+if grep -qxF "$UDEV_RULE" /etc/udev/rules.d/99-uinput.rules 2>/dev/null; then
+    echo "==> udev rule for /dev/uinput already installed"
+else
+    echo "==> Installing udev rule for /dev/uinput"
+    echo "$UDEV_RULE" | sudo tee /etc/udev/rules.d/99-uinput.rules > /dev/null
+    sudo udevadm control --reload-rules
+    sudo udevadm trigger
+fi
 
 # ---------------------------------------------------------------------------
 # Add user to the input group
 # ---------------------------------------------------------------------------
 
-echo "==> Adding $USER to the 'input' group"
-sudo gpasswd -a "$USER" input
+if id -nG "$USER" | tr ' ' '\n' | grep -qx input; then
+    echo "==> $USER is already in the 'input' group"
+else
+    echo "==> Adding $USER to the 'input' group"
+    sudo gpasswd -a "$USER" input
+fi
 
 # ---------------------------------------------------------------------------
 # ydotoold autostart
@@ -132,6 +148,7 @@ AUTOSTART
 echo "==> Installing GNOME Shell extension to $EXT_DIR"
 mkdir -p "$EXT_DIR"
 cp -r "$SCRIPT_DIR/sayd@local/"* "$EXT_DIR/"
+rm -f "${EXT_DIR:?}"/*.backup
 
 echo "==> Compiling GSettings schema"
 glib-compile-schemas "$EXT_DIR/schemas"
