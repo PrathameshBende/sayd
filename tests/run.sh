@@ -7,4 +7,4 @@ for pkg in cublas cudnn cuda_nvrtc cuda_runtime; do
     [ -d "$PYLIB/nvidia/$pkg/lib" ] && LD_LIBRARY_PATH="$PYLIB/nvidia/$pkg/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 done
 export LD_LIBRARY_PATH
-exec "$VENV/bin/python3" -I "$(dirname "$0")/offline_test.py" "${1:-cuda}" 2>&1 | grep -vE '^\S+ \S+ \[INFO\] (Toggle ignored|Processing audio|VAD filter)'
+exec "$VENV/bin/python3" -I "$(dirname "$0")/offline_test.py" "${1:-parakeet}" 2>&1 | grep -vE '^\S+ \S+ \[INFO\] (Toggle ignored|Processing audio|VAD filter)'

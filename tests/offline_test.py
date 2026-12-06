@@ -2,18 +2,18 @@
 End-to-end test of sayd-daemon without a microphone or typing.
 
 A fake mic plays two espeak-ng sentences separated by a 1 s pause through the
-real daemon code and the real Whisper model; typed text is captured instead of
-sent to ydotool.
+real daemon code and the real speech model; typed text is captured instead of
+sent to ydotool. Custom words are set so the correction step is exercised too.
 
-  ~/.local/share/sayd/launch-daemon.sh is not used; run with:
-  tests/run.sh            # GPU (CUDA)
-  tests/run.sh cpu        # CPU
+  tests/run.sh               # Parakeet (CPU, default engine)
+  tests/run.sh whisper       # Whisper on GPU (fails instead of falling back to CPU)
+  tests/run.sh whisper-cpu   # Whisper on CPU
 """
 import importlib.util, os, subprocess, sys, tempfile, threading, time, wave
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEVICE = sys.argv[1] if len(sys.argv) > 1 else "cuda"
+MODE = sys.argv[1] if len(sys.argv) > 1 else "parakeet"
 spec = importlib.util.spec_from_file_location("sayd", os.path.join(HERE, "..", "sayd-daemon.py"))
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 
@@ -54,19 +54,21 @@ class FakeStream:
 m.sd.InputStream = FakeStream
 typed = []
 m.inject_text = lambda t: typed.append(t.strip())
-m._config.update(model="small.en", chunk_seconds=12)
+m._config.update(model="small.en", chunk_seconds=12, vocabulary="Speech recognition, Docker")
+m._config["engine"] = "whisper" if MODE.startswith("whisper") else "parakeet"
+if MODE == "whisper":
+    m._config["cpu_fallback"] = False   # fail loudly instead of silently using CPU
+elif MODE == "whisper-cpu":
+    m.WhisperEngine.__init__ = lambda self: (setattr(self, "model", __import__("faster_whisper").WhisperModel(
+        "small.en", device="cpu", compute_type="int8")), setattr(self, "device", "cpu"))[0]
 
 d = m.SaydDaemon()
-if DEVICE == "cpu":
-    m.load_model = lambda: (__import__("faster_whisper").WhisperModel("small.en", device="cpu", compute_type="int8"), "cpu")
-else:
-    m._config["cpu_fallback"] = False   # fail loudly instead of silently using CPU
 d.start_model_load()
 while d.get_state() != "idle":
     if d.shutdown_event.is_set():
         sys.exit("model failed to load")
     time.sleep(0.2)
-print("MODEL DEVICE:", d.device_used)
+print("ENGINE:", type(d.model).__name__, "on", d.device_used)
 
 # 1. normal session
 d.toggle_recording(); assert d.get_state() == "recording"

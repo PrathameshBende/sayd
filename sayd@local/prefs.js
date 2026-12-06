@@ -23,8 +23,11 @@ const CONFIG_PATH = GLib.build_filenamev([
     GLib.get_home_dir(), '.config', 'sayd', 'config.json',
 ]);
 
+const ENGINES = ['parakeet', 'whisper'];
+const ENGINE_LABELS = ['Parakeet (CPU, recommended)', 'Whisper (GPU)'];
+
 const WHISPER_MODELS = [
-    'tiny.en', 'base.en', 'small.en', 'medium.en', 'large-v3',
+    'tiny.en', 'base.en', 'small.en', 'medium.en', 'distil-large-v3.5', 'large-v3-turbo',
 ];
 
 export default class saydPreferences extends ExtensionPreferences {
@@ -113,10 +116,21 @@ export default class saydPreferences extends ExtensionPreferences {
 
         // --- Model group ---
         const modelGroup = new Adw.PreferencesGroup({
-            title: _('Transcription Model'),
-            description: _('Larger models are more accurate but slower and use more VRAM'),
+            title: _('Transcription Engine'),
+            description: _('Parakeet: about half the errors of Whisper small.en, slightly faster, no GPU needed (~640 MB download on first use). Whisper: needs an NVIDIA GPU to be fast; larger models are more accurate but slower.'),
         });
         generalPage.add(modelGroup);
+
+        const engineRow = new Adw.ComboRow({
+            title: _('Engine'),
+            model: Gtk.StringList.new(ENGINE_LABELS),
+        });
+        modelGroup.add(engineRow);
+        const engineIdx = ENGINES.indexOf(settings.get_string('engine'));
+        engineRow.selected = engineIdx >= 0 ? engineIdx : 0;
+        engineRow.connect('notify::selected', () => {
+            settings.set_string('engine', ENGINES[engineRow.selected]);
+        });
 
         const modelRow = new Adw.ComboRow({
             title: _('Whisper model'),
@@ -139,6 +153,15 @@ export default class saydPreferences extends ExtensionPreferences {
         });
         modelGroup.add(cpuFallbackRow);
         settings.bind('cpu-fallback', cpuFallbackRow, 'active', Gio.SettingsBindFlags.DEFAULT);
+
+        // Whisper-only options are greyed out while Parakeet is selected.
+        const syncEngineRows = () => {
+            const whisper = settings.get_string('engine') === 'whisper';
+            modelRow.sensitive = whisper;
+            cpuFallbackRow.sensitive = whisper;
+        };
+        settings.connect('changed::engine', syncEngineRows);
+        syncEngineRows();
 
         // --- Vocabulary group ---
         const vocabGroup = new Adw.PreferencesGroup({
@@ -536,7 +559,7 @@ export default class saydPreferences extends ExtensionPreferences {
         // setting changes.
         // -----------------------------------------------------------
         const keysToWatch = [
-            'model', 'input-device', 'chunk-seconds', 'vocabulary',
+            'engine', 'model', 'input-device', 'chunk-seconds', 'vocabulary',
             'idle-timeout-never', 'idle-timeout-minutes', 'cpu-fallback',
             'color-idle', 'color-recording', 'color-loading',
         ];
@@ -547,6 +570,7 @@ export default class saydPreferences extends ExtensionPreferences {
                 : settings.get_int('idle-timeout-minutes') * 60;
 
             const config = {
+                engine: settings.get_string('engine'),
                 model: settings.get_string('model'),
                 input_device: settings.get_string('input-device'),
                 chunk_seconds: settings.get_double('chunk-seconds'),

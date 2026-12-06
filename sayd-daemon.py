@@ -5,9 +5,13 @@ sayd-daemon.py - Speech-to-text background daemon for GNOME/Wayland.
 Reads config from ~/.config/sayd/config.json (written by the GNOME
 extension's preferences page).
 
-Audio is split into segments at natural pauses (not at fixed intervals), and
-the tail of the text already typed in this session is passed to Whisper as a
-prompt, so context carries across segments.
+Speech-to-text engine: NVIDIA Parakeet TDT 0.6B v2 on CPU via sherpa-onnx
+(default), or faster-whisper. See bench/RESULTS.md for the comparison.
+
+Audio is split into segments at natural pauses (not at fixed intervals). With
+Whisper, the tail of the text already typed is passed as a prompt so context
+carries across segments. Custom words are applied as Whisper hotwords and, for
+both engines, as a spelling correction after transcription.
 
 Protocol (newline-delimited plain text over Unix socket):
   Commands:
@@ -33,6 +37,8 @@ import queue
 import subprocess
 import signal
 import logging
+import re
+from difflib import SequenceMatcher
 from pathlib import Path
 
 import numpy as np
@@ -57,9 +63,11 @@ CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
 # ---------------------------------------------------------------------------
 
 DEFAULTS = {
-    "model":           "small.en",
+    "model":           "small.en",  # Whisper model (engine = whisper)
     "input_device":    "",          # "" = system default
     "chunk_seconds":   12,          # max segment length; segments normally end at pauses
+    "engine":          "parakeet",  # "parakeet" (CPU, recommended) or "whisper"
+    "cpu_threads":     0,           # 0 = auto (physical cores, max 6)
     "vocabulary":      "",          # names/terms to bias recognition, e.g. "Prathamesh, The Mentalist"
     "idle_timeout":    900,         # seconds; 0 = never
     "cpu_fallback":    True,        # fall back to CPU if CUDA unavailable
@@ -140,31 +148,205 @@ log = logging.getLogger("sayd")
 
 
 # ---------------------------------------------------------------------------
-# Model loading
+# Speech-to-text engines
+#
+# Both engines expose transcribe(audio, context, hotwords, want_words) ->
+# (text, words) where words is a list of (start_seconds, word) or None.
+# See bench/RESULTS.md for why Parakeet is the default.
 # ---------------------------------------------------------------------------
 
-def load_model():
-    from faster_whisper import WhisperModel
-    model_name = cfg("model")
-    cpu_fallback = cfg("cpu_fallback")
+PARAKEET_NAME = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+PARAKEET_URL  = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+                 f"{PARAKEET_NAME}.tar.bz2")
+MODELS_DIR    = APP_DIR / "models"
 
-    try:
-        # int8 weights + float16 activations: ~3x faster than pure float16 on
-        # GPUs without fast FP16 (e.g. GTX 16xx), same accuracy, less VRAM.
-        log.info("Loading model '%s' on CUDA (int8_float16)...", model_name)
-        model = WhisperModel(model_name, device="cuda", compute_type="int8_float16")
-        log.info("Model loaded on CUDA.")
-        return model, "cuda"
-    except Exception as exc:
-        if not cpu_fallback:
-            log.error("CUDA load failed and cpu_fallback=false. Exiting: %s", exc)
-            raise
-        log.warning("CUDA load failed (%s). Falling back to CPU.", exc)
 
-    log.info("Loading model '%s' on CPU (int8)...", model_name)
-    model = WhisperModel(model_name, device="cpu", compute_type="int8")
-    log.info("Model loaded on CPU.")
-    return model, "cpu"
+def _default_threads():
+    # Physical cores, capped at 6 (benchmarked sweet spot); leave headroom on small CPUs.
+    return max(1, min(6, (os.cpu_count() or 2) // 2))
+
+
+class ParakeetEngine:
+    """NVIDIA Parakeet TDT 0.6B v2 (int8) on CPU via sherpa-onnx. No CUDA needed."""
+    device = "cpu"
+
+    def __init__(self):
+        import sherpa_onnx
+        d = self._ensure_model()
+        threads = int(cfg("cpu_threads") or 0) or _default_threads()
+        log.info("Loading Parakeet TDT 0.6B v2 (int8, CPU, %d threads)...", threads)
+        self.rec = sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=str(d / "encoder.int8.onnx"), decoder=str(d / "decoder.int8.onnx"),
+            joiner=str(d / "joiner.int8.onnx"), tokens=str(d / "tokens.txt"),
+            num_threads=threads, model_type="nemo_transducer", decoding_method="greedy_search")
+        log.info("Parakeet loaded.")
+
+    @staticmethod
+    def _ensure_model():
+        d = MODELS_DIR / PARAKEET_NAME
+        if (d / "encoder.int8.onnx").exists() and (d / "tokens.txt").exists():
+            return d
+        import tarfile, tempfile, urllib.request
+        MODELS_DIR.mkdir(parents=True, exist_ok=True)
+        log.info("Downloading Parakeet model (~640 MB, first run only)...")
+        with tempfile.TemporaryDirectory(dir=MODELS_DIR) as tmp:
+            arc = Path(tmp) / "model.tar.bz2"
+            urllib.request.urlretrieve(PARAKEET_URL, arc)
+            log.info("Extracting Parakeet model...")
+            with tarfile.open(arc, "r:bz2") as tf:
+                tf.extractall(tmp, filter="data")
+            (Path(tmp) / PARAKEET_NAME).rename(d)
+        return d
+
+    def transcribe(self, audio, context, hotwords, want_words):
+        s = self.rec.create_stream()
+        s.accept_waveform(SAMPLE_RATE, audio)
+        self.rec.decode_stream(s)
+        r = s.result
+        words = None
+        if want_words:
+            # Tokens that start with a space begin a new word; timings are free.
+            words = []
+            for tok, ts in zip(r.tokens, r.timestamps):
+                if tok.startswith(" ") or not words:
+                    words.append([ts, tok.strip()])
+                else:
+                    words[-1][1] += tok
+            words = [(t, w) for t, w in words]
+        return r.text.strip(), words
+
+
+class WhisperEngine:
+    """faster-whisper; CUDA (int8_float16) with optional CPU fallback."""
+
+    def __init__(self):
+        from faster_whisper import WhisperModel
+        name = cfg("model")
+        try:
+            # int8 weights + float16 activations: ~3x faster than pure float16 on
+            # GPUs without fast FP16 (e.g. GTX 16xx), same accuracy, less VRAM.
+            log.info("Loading Whisper '%s' on CUDA (int8_float16)...", name)
+            self.model = WhisperModel(name, device="cuda", compute_type="int8_float16")
+            self.device = "cuda"
+        except Exception as exc:
+            if not cfg("cpu_fallback"):
+                log.error("CUDA load failed and cpu_fallback=false: %s", exc)
+                raise
+            log.warning("CUDA load failed (%s). Falling back to CPU.", exc)
+            self.model = WhisperModel(name, device="cpu", compute_type="int8",
+                                      cpu_threads=int(cfg("cpu_threads") or 0) or _default_threads())
+            self.device = "cpu"
+        log.info("Whisper loaded on %s.", self.device)
+
+    def transcribe(self, audio, context, hotwords, want_words):
+        segments, _info = self.model.transcribe(
+            audio, language="en", beam_size=1,
+            vad_filter=False,          # sayd segments speech itself; the filter clips word edges
+            condition_on_previous_text=False,
+            initial_prompt=context or None,
+            hotwords=hotwords or None,
+            without_timestamps=True,
+            word_timestamps=want_words,
+            no_speech_threshold=0.6,
+        )
+        kept = [
+            seg for seg in segments
+            if (getattr(seg, "no_speech_prob", 0) or 0) <= 0.6
+            and (getattr(seg, "avg_logprob", 0) or 0) >= -1.0
+        ]
+        words = [(w.start, w.word.strip()) for seg in kept for w in (seg.words or [])] if want_words else None
+        return "".join(seg.text for seg in kept).strip(), words
+
+
+def load_engine():
+    if (cfg("engine") or "parakeet") == "whisper":
+        return WhisperEngine()
+    return ParakeetEngine()
+
+
+# ---------------------------------------------------------------------------
+# Custom-word correction (bench/vocab_fix.py)
+#
+# After transcription, a run of 1-3 words spelled similarly to a custom word
+# is replaced with it ("Pratamish" -> "Prathamesh", "poster SQL" ->
+# "PostgreSQL"). Spans made only of ordinary English words need a near-exact
+# match, so "pasta mesh" or "poster board" are left alone.
+# ---------------------------------------------------------------------------
+
+_FIX_THRESH = 0.72
+_FIX_REAL_WORDS_THRESH = 0.95
+_FIX_MIN_LEN = 5
+try:
+    with open("/usr/share/dict/words", encoding="utf-8", errors="ignore") as _f:
+        _DICT = {w.strip().lower() for w in _f if w.strip().islower()}
+except OSError:
+    _DICT = set()
+    _FIX_THRESH = 0.85          # no word list: be stricter everywhere
+
+
+def _is_word(w):
+    w = w.lower().replace("'s", "")
+    if w in _DICT:
+        return True
+    for suf, add in (("ies", "y"), ("es", ""), ("s", ""), ("ed", ""), ("ed", "e"),
+                     ("ing", ""), ("ing", "e"), ("ly", "")):
+        if w.endswith(suf) and len(w) > len(suf) + 2 and (w[: -len(suf)] + add) in _DICT:
+            return True
+    return False
+
+
+def _fix_key(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def vocab_fix(text, vocab):
+    if not vocab or not text:
+        return text
+    toks = text.split()
+    words = [re.match(r"^(\W*)(.*?)(\W*)$", t).groups() for t in toks]   # (lead, core, trail)
+    taken = [False] * len(toks)
+    repl = {}
+    for v in sorted(vocab, key=len, reverse=True):
+        key, nv = _fix_key(v), len(v.split())
+        if not key:
+            continue
+        best = None
+        for n in sorted({max(1, nv - 1), nv, nv + 1}):
+            for i in range(0, len(toks) - n + 1):
+                if any(taken[i:i + n]):
+                    continue
+                span = [w[1] for w in words[i:i + n]]
+                ck = _fix_key("".join(span))
+                if not ck or abs(len(ck) - len(key)) > 0.4 * len(key):
+                    continue
+                if ck == key:
+                    r = 1.0
+                elif len(key) >= _FIX_MIN_LEN:
+                    r = SequenceMatcher(None, ck, key).ratio()
+                else:
+                    continue
+                need = _FIX_REAL_WORDS_THRESH if _DICT and all(_is_word(w) for w in span if w) else _FIX_THRESH
+                if r >= need and (best is None or r > best[0]):
+                    best = (r, i, n)
+        if best:
+            _, i, n = best
+            for k in range(i, i + n):
+                taken[k] = True
+            repl[i] = (i + n, words[i][0] + v + words[i + n - 1][2])
+    out, i = [], 0
+    while i < len(toks):
+        if i in repl:
+            j, t = repl[i]
+            out.append(t)
+            i = j
+        else:
+            out.append(toks[i])
+            i += 1
+    return " ".join(out)
+
+
+def vocab_list():
+    return [w.strip() for w in (cfg("vocabulary") or "").split(",") if w.strip()]
 
 
 # ---------------------------------------------------------------------------
@@ -264,20 +446,42 @@ class SaydDaemon:
     def start_model_load(self):
         def _load():
             try:
-                self.model, self.device_used = load_model()
+                engine = load_engine()
                 # Warm-up pass so the first real dictation doesn't pay for
                 # kernel/graph initialisation.
                 try:
-                    segs, _ = self.model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en")
-                    list(segs)
+                    engine.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), "", None, False)
                 except Exception:
                     pass
+                self.model, self.device_used = engine, engine.device
                 self.set_state(self.STATE_IDLE)
                 self.last_activity_time = time.time()
             except Exception:
                 log.exception("Failed to load model")
                 self.shutdown_event.set()
         threading.Thread(target=_load, daemon=True, name="model-loader").start()
+
+    def _engine_key(self):
+        return (cfg("engine") or "parakeet", cfg("model") if cfg("engine") == "whisper" else None,
+                cfg("cpu_threads"))
+
+    def reload_config(self):
+        """Re-read config; if the engine/model changed, reload it once idle."""
+        before = self._engine_key()
+        load_config()
+        if self._engine_key() != before:
+            self._reload_engine_pending = True
+            self._maybe_reload_engine()
+
+    def _maybe_reload_engine(self):
+        with self._state_lock:
+            if not getattr(self, "_reload_engine_pending", False) or self.state != self.STATE_IDLE:
+                return
+            self._reload_engine_pending = False
+            self.state = self.STATE_LOADING
+        log.info("Engine settings changed; reloading model.")
+        self.unload_model()
+        self.start_model_load()
 
     def unload_model(self):
         if self.model is not None:
@@ -328,6 +532,7 @@ class SaydDaemon:
             log.info("State -> %s", self.STATE_IDLE)
         self.last_activity_time = time.time()
         log.info("Recording stopped.")
+        self._maybe_reload_engine()
 
     # -- shutdown / watchdog -------------------------------------------------
 
@@ -378,6 +583,7 @@ class _Session:
         self.cancel_event = threading.Event()   # abort: drop everything
         self.rate = SAMPLE_RATE
         self.context = ""
+        self.after_hold = False
         self.record = threading.Thread(target=self._record_loop, daemon=True, name="record")
         self.worker = threading.Thread(target=self._worker_loop, daemon=True, name="transcribe")
 
@@ -565,44 +771,38 @@ class _Session:
         and return its audio (from just before the word) for the next segment."""
         if self.cancel_event.is_set():
             return None
-        model = self.d.model
-        if model is None:
+        engine = self.d.model
+        if engine is None:
             return None
         t0 = time.time()
         held = None
+        vocab = vocab_list()
         try:
-            segments, _info = model.transcribe(
-                audio, language="en", beam_size=1,
-                vad_filter=True,
-                vad_parameters=dict(min_silence_duration_ms=300),
-                condition_on_previous_text=False,
-                initial_prompt=self.context or None,
-                hotwords=(cfg("vocabulary") or "").strip() or None,
-                without_timestamps=True,
-                word_timestamps=carry,
-                no_speech_threshold=0.6,
-            )
-            kept = [
-                seg for seg in segments
-                if (getattr(seg, "no_speech_prob", 0) or 0) <= 0.6
-                and (getattr(seg, "avg_logprob", 0) or 0) >= -1.0
-            ]
-            if carry:
-                words = [w for seg in kept for w in (seg.words or [])]
-                if len(words) >= 2:
-                    start = max(0.0, words[-1].start - 0.05)
-                    if len(audio) / SAMPLE_RATE - start <= self.HOLD_MAX_S:
-                        held = audio[int(start * SAMPLE_RATE):]
-                        text = "".join(w.word for w in words[:-1]).strip()
-                    else:
-                        text = "".join(w.word for w in words).strip()
-                else:
-                    text = "".join(w.word for w in words).strip()
-            else:
-                text = "".join(seg.text for seg in kept).strip()
+            text, words = engine.transcribe(audio, self.context, ", ".join(vocab), carry)
+            if carry and words and len(words) >= 2:
+                start = max(0.0, words[-1][0] - 0.05)
+                if len(audio) / SAMPLE_RATE - start <= self.HOLD_MAX_S:
+                    held = audio[int(start * SAMPLE_RATE):]
+                    text = " ".join(w for _, w in words[:-1]).strip()
         except Exception:
             log.exception("Transcription error")
             return None
+        text = vocab_fix(text, vocab)
+        # Word timings are approximate, so audio held back after a hard cut
+        # can include the tail of the previous word; drop it if it repeats.
+        if self.after_hold and text:
+            first, _, rest = text.partition(" ")
+            if _fix_key(first) and _fix_key(first) == _fix_key(self.context.rsplit(" ", 1)[-1]):
+                log.info("Dropped repeated word after hold-back: %s", first)
+                text = rest
+        self.after_hold = held is not None
+        # Models capitalise the start of every segment; mid-sentence, lowercase
+        # an ordinary word ("...last / Night was" -> "night was"), keep names and "I".
+        if text and self.context and self.context.rstrip()[-1:] not in ".?!":
+            first, sep, rest = text.partition(" ")
+            core = first.rstrip(",.;:!?")
+            if core[:1].isupper() and core[1:].islower() and core != "I" and core.lower() in _DICT:
+                text = first[:1].lower() + first[1:] + sep + rest
         if not text or self.cancel_event.is_set():
             return held
         # Whisper occasionally just echoes the end of its prompt; drop that.
@@ -647,7 +847,7 @@ class ControlHandler(socketserver.BaseRequestHandler):
                 self._respond(daemon.get_state())
 
             elif cmd == "reload-config":
-                load_config()
+                daemon.reload_config()
                 self._respond("ok")
 
             elif cmd == "list-devices":
