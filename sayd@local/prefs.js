@@ -23,8 +23,8 @@ const CONFIG_PATH = GLib.build_filenamev([
     GLib.get_home_dir(), '.config', 'sayd', 'config.json',
 ]);
 
-const ENGINES = ['parakeet', 'whisper'];
-const ENGINE_LABELS = ['Parakeet (CPU, recommended)', 'Whisper (GPU)'];
+const ENGINES = ['parakeet', 'parakeet-cpu', 'whisper'];
+const ENGINE_LABELS = ['Parakeet (GPU, recommended)', 'Parakeet (CPU only)', 'Whisper'];
 
 const WHISPER_MODELS = [
     'tiny.en', 'base.en', 'small.en', 'medium.en', 'distil-large-v3.5', 'large-v3-turbo',
@@ -117,7 +117,7 @@ export default class saydPreferences extends ExtensionPreferences {
         // --- Model group ---
         const modelGroup = new Adw.PreferencesGroup({
             title: _('Transcription Engine'),
-            description: _('Parakeet: about half the errors of Whisper small.en, slightly faster, no GPU needed (~640 MB download on first use). Whisper: needs an NVIDIA GPU to be fast; larger models are more accurate but slower.'),
+            description: _('Parakeet (GPU): about half the errors of Whisper small.en, ~0.1 s per sentence, leaves the CPU free; uses the CPU automatically if the GPU is unavailable. Parakeet (CPU only): same text, no GPU, but keeps the CPU busy while transcribing. Whisper: older engine, more errors; larger models are more accurate but slower.'),
         });
         generalPage.add(modelGroup);
 
@@ -149,16 +149,16 @@ export default class saydPreferences extends ExtensionPreferences {
 
         const cpuFallbackRow = new Adw.SwitchRow({
             title: _('Fall back to CPU'),
-            subtitle: _('If CUDA is unavailable, use CPU instead of failing'),
+            subtitle: _('If the GPU is unavailable (e.g. after a driver update), use the CPU instead of failing'),
         });
         modelGroup.add(cpuFallbackRow);
         settings.bind('cpu-fallback', cpuFallbackRow, 'active', Gio.SettingsBindFlags.DEFAULT);
 
-        // Whisper-only options are greyed out while Parakeet is selected.
+        // Grey out options that don't apply to the selected engine.
         const syncEngineRows = () => {
-            const whisper = settings.get_string('engine') === 'whisper';
-            modelRow.sensitive = whisper;
-            cpuFallbackRow.sensitive = whisper;
+            const engine = settings.get_string('engine');
+            modelRow.sensitive = engine === 'whisper';
+            cpuFallbackRow.sensitive = engine !== 'parakeet-cpu';
         };
         settings.connect('changed::engine', syncEngineRows);
         syncEngineRows();

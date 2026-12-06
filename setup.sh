@@ -50,7 +50,10 @@ else
     python3 -m venv "$DAEMON_DIR/venv"
     "$DAEMON_DIR/venv/bin/pip" install --upgrade pip -q
 fi
-"$DAEMON_DIR/venv/bin/pip" install sherpa-onnx faster-whisper sounddevice numpy -q
+PIP="$DAEMON_DIR/venv/bin/pip"
+export PIP_DISABLE_PIP_VERSION_CHECK=1
+echo "==> Installing Python packages (exact versions from requirements.txt)"
+"$PIP" install -q -r "$SCRIPT_DIR/requirements.txt"
 
 # Parakeet model for the default engine (~640 MB). The daemon would also fetch
 # it on first use, but doing it here avoids a long first "loading" state.
@@ -68,13 +71,37 @@ else
     rm -rf "${TMP:?}"
 fi
 
-# The CUDA libraries are ~2-3 GB and only used by the Whisper engine: only
-# fetch them when there is an NVIDIA GPU.
+# GPU: CUDA 12 from pip packages (~2.5 GB, no system CUDA toolkit) and the
+# 8-bit Parakeet model for the GPU, built once from the official fp32 export.
 if [ -e /proc/driver/nvidia/version ] || lspci 2>/dev/null | grep -qi 'nvidia'; then
-    echo "==> NVIDIA GPU found: installing CUDA pip packages for GPU transcription"
-    "$DAEMON_DIR/venv/bin/pip" install nvidia-cublas-cu12 nvidia-cudnn-cu12 -q
+    echo "==> NVIDIA GPU found: installing GPU packages (exact versions from requirements-gpu.txt)"
+    "$PIP" install -q -r "$SCRIPT_DIR/requirements-gpu.txt"
+    # onnxruntime (CPU) and onnxruntime-gpu share a module directory: keep only the GPU one.
+    if "$PIP" show -q onnxruntime >/dev/null 2>&1; then
+        "$PIP" uninstall -q -y onnxruntime
+        "$PIP" install -q --force-reinstall --no-deps \
+            "$(grep -m1 '^onnxruntime-gpu==' "$SCRIPT_DIR/requirements-gpu.txt")"
+    fi
+
+    GPU_MODEL="$DAEMON_DIR/models/parakeet-tdt-0.6b-v2-w8"
+    if [ -f "$GPU_MODEL/encoder-model.onnx" ]; then
+        echo "==> GPU model already built"
+    else
+        echo "==> Downloading Parakeet for the GPU (~2.5 GB, one time)"
+        # Pinned to one revision so the model can never change under sayd.
+        HF="https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85"
+        mkdir -p "$DAEMON_DIR/models"
+        TMP=$(mktemp -d "$DAEMON_DIR/models/.dl.XXXXXX")
+        for f in config.json vocab.txt nemo128.onnx decoder_joint-model.onnx \
+                 encoder-model.onnx encoder-model.onnx.data; do
+            curl -fL --progress-bar -o "$TMP/$f" "$HF/$f"
+        done
+        echo "==> Building the 8-bit GPU model (a minute or two)"
+        "$DAEMON_DIR/venv/bin/python3" -I "$SCRIPT_DIR/build-gpu-model.py" "$TMP" "$GPU_MODEL"
+        rm -rf "${TMP:?}"
+    fi
 else
-    echo "==> No NVIDIA GPU found: skipping CUDA packages (CPU transcription)"
+    echo "==> No NVIDIA GPU found: skipping GPU packages (Parakeet runs on the CPU)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -95,10 +122,10 @@ DAEMON_DIR="\$HOME/.local/share/sayd"
 VENV="\$DAEMON_DIR/venv"
 PYLIB="$PYLIB"
 
-# Add nvidia pip-package lib dirs to LD_LIBRARY_PATH so ctranslate2
-# can find cuBLAS/cuDNN without a system-level CUDA install.
+# Add nvidia pip-package lib dirs to LD_LIBRARY_PATH so ctranslate2 and
+# onnxruntime-gpu find CUDA without a system-level CUDA install.
 EXTRA_LD_PATHS=""
-for pkg in cublas cudnn cuda_nvrtc cuda_runtime cuda_cupti; do
+for pkg in cuda_runtime cublas cudnn cufft curand cuda_nvrtc nvjitlink; do
     libdir="\$PYLIB/nvidia/\$pkg/lib"
     [ -d "\$libdir" ] && EXTRA_LD_PATHS="\$EXTRA_LD_PATHS:\$libdir"
 done
@@ -191,8 +218,7 @@ Next steps:
          shell restarts without a re-login)
 
   2. Press Super+H — the daemon starts in the background.
-     First launch downloads the Whisper model (~250 MB) and may
-     take 20–30 seconds.
+     The speech model loads in a few seconds (yellow icon).
 
   3. The top-bar mic icon shows:
        dim grey   — daemon not running
